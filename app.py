@@ -1,10 +1,12 @@
-"""CONFESS+ : Voting anonim + Private Confess (Flask, satu file)."""
-import base64, hashlib, io, os, secrets, sqlite3, threading, time
+"""CONFESS+ : voting, chat anonim, private confess, leaderboard (Flask)."""
+import base64, hashlib, io, logging, os, secrets, sqlite3, threading, time
 from pathlib import Path
 
 from flask import Flask, abort, g, jsonify, redirect, render_template_string, request, session, url_for
 from PIL import Image, ImageOps
 from werkzeug.security import check_password_hash, generate_password_hash
+
+import extra
 
 BASE = Path(__file__).parent
 DATA = Path(os.environ.get("CONFESS_DATA", BASE / "data"))
@@ -131,6 +133,7 @@ button,.btn{display:block;width:100%;border:0;border-radius:14px;padding:13px;cu
 .ghost{background:#241b29;margin-top:10px}
 .row{display:block;margin-bottom:12px;color:inherit;text-decoration:none}
 .meta{display:flex;justify-content:space-between;gap:10px;overflow-wrap:anywhere}
+#st span{flex-shrink:0}
 .bar{height:10px;background:#241b29;border-radius:9px;overflow:hidden;margin-top:4px}
 .bar i{display:block;height:100%;background:linear-gradient(90deg,#ff3d9a,#a855f7);transition:width .6s}
 .pick{display:flex;gap:10px;align-items:center;padding:12px;border:1px solid #3b2a44;border-radius:12px;margin-bottom:8px;cursor:pointer;overflow-wrap:anywhere}
@@ -138,7 +141,7 @@ button,.btn{display:block;width:100%;border:0;border-radius:14px;padding:13px;cu
 .err{background:#3a1222;border:1px solid #a52a5c;border-radius:12px;padding:12px;margin-bottom:14px}
 .msg{white-space:pre-wrap;overflow-wrap:anywhere}
 img{max-width:100%;border-radius:14px;margin-top:10px}
-nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#130f16ee;border-top:1px solid #33203a;padding:8px 6px calc(8px + env(safe-area-inset-bottom))}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#130f16;border-top:1px solid #33203a;padding:8px 6px calc(8px + env(safe-area-inset-bottom))}
 nav a{flex:1;text-align:center;color:#8f8295;text-decoration:none;font-size:12px;border-radius:12px;padding:6px 0}
 nav a span{display:block;font-size:21px}nav a.on{color:#ff77b8;background:#2a1530}
 </style></head><body><main><div class="logo">CONFESS+</div>{{ body|safe }}</main>
@@ -157,6 +160,7 @@ HOME = """<h1>Voting anonim</h1><p class="sub">Bikin room, sebar link-nya, hasil
 <form class="card" method="post"><input type="hidden" name="csrf" value="{{csrf}}">
 <label>Pertanyaan<input name="title" maxlength="100" required placeholder="Siapa paling lucu di kelas?"></label>
 <label>Pilihan (satu per baris, 2 sampai 12)<textarea name="options" rows="5" required></textarea></label>
+<label class="pick"><input type="checkbox" name="ranked" value="1">Masukin hasilnya ke Top Crush</label>
 <button>Buat Room</button></form>
 {% if rooms %}<div class="card"><h2>Room buatan lu</h2>{% for r in rooms %}
 <a class="row" href="/v/{{r.id}}">{{r.title}} →</a>{% endfor %}</div>{% endif %}"""
@@ -172,7 +176,8 @@ def home():
         if title and 2 <= len(names) <= 12:
             rid = secrets.token_urlsafe(6)
             with db() as con:
-                con.execute("INSERT INTO room(id,title,owner,created) VALUES(?,?,?,?)", (rid, title, uid, time.time()))
+                con.execute("INSERT INTO room(id,title,owner,created,ranked) VALUES(?,?,?,?,?)",
+                            (rid, title, uid, time.time(), 1 if request.form.get("ranked") else 0))
                 con.executemany("INSERT INTO opt(room,name) VALUES(?,?)", [(rid, n) for n in names])
             return redirect(url_for("room", rid=rid))
         err = "Isi pertanyaan dan 2 sampai 12 pilihan yang berbeda."
@@ -249,6 +254,8 @@ NEW = """<h1>Private confess</h1><p class="sub">Cuma yang pegang link dan passwo
 <form class="card" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}">
 <label>Isi confess<textarea name="body" rows="5" maxlength="2000" required></textarea></label>
 <label>Foto (opsional, maks 5 MB)<input type="file" name="photo" accept="image/*"></label>
+<label>Buat siapa? (opsional, nama panggilan)<input name="to" maxlength="30"></label>
+<label class="pick"><input type="checkbox" name="count" value="1">Hitung nama ini di Top Confess (nama tampil publik)</label>
 <label>Password (min. 4 karakter)<input type="password" name="pw" minlength="4" maxlength="64" required></label>
 <label>Kapan dihapus<select name="mode"><option value="once">Dibuka 1x (hangus kalau 24 jam gak dibuka)</option>
 <option value="day">Hapus 24 jam (bisa dibuka berkali-kali)</option></select></label>
@@ -286,6 +293,8 @@ def private():
             with db() as con:
                 con.execute("INSERT INTO secret(id,pw,body,photo,mode,expires) VALUES(?,?,?,?,?,?)",
                             (sid, generate_password_hash(pw), body, photo, mode, time.time() + DAY))
+                if request.form.get("count"):
+                    extra.add_tally(con, request.form.get("to", ""))
             link = request.host_url.rstrip("/") + url_for("open_secret", sid=sid)
             if request.headers.get("X-Forwarded-Proto") == "https":
                 link = link.replace("http://", "https://", 1)
@@ -328,20 +337,6 @@ def open_secret(sid):
     return page("private", SHOW, body=s["body"], photo=photo, mode=s["mode"])
 
 
-# ---------- TAHAP BERIKUTNYA ----------
-SOON = """<div class="card"><h2>{{title}}</h2><p>Segera hadir.</p></div>"""
-
-
-@app.route("/chat")
-def chat():
-    return page("chat", SOON, title="💬 Chat anonim")
-
-
-@app.route("/rank")
-def rank():
-    return page("rank", SOON, title="🏆 Leaderboard")
-
-
 @app.errorhandler(400)
 @app.errorhandler(403)
 @app.errorhandler(404)
@@ -354,5 +349,8 @@ def error(e):
     return page("", '<div class="card"><p>{{text}}</p><a class="btn" href="/">Ke beranda</a></div>', e.code, text=text)
 
 
+extra.register(app, db, page, limit, me)
+
 if __name__ == "__main__":
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)  # jangan catat IP pengunjung
     app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 8090)), threaded=True)
