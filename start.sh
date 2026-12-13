@@ -30,12 +30,16 @@ fi
 
 ./stop.sh >/dev/null 2>&1 || true
 
-PORT="$PORT" nohup venv/bin/python app.py > app.log 2>&1 &
+mkdir -p data
+rm -f data/link.txt
+venv/bin/python monitor.py init
+: > app.log; : > tunnel.log
+PORT="$PORT" nohup venv/bin/python app.py >> app.log 2>&1 &
 echo $! > app.pid
 sleep 2
 kill -0 "$(cat app.pid)" 2>/dev/null || { echo "App gagal jalan (port $PORT kepakai?):"; tail -n 20 app.log; exit 1; }
 
-nohup "$CF" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > tunnel.log 2>&1 &
+nohup "$CF" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >> tunnel.log 2>&1 &
 echo $! > tunnel.pid
 
 echo ">> Menunggu link..."
@@ -43,7 +47,9 @@ for _ in $(seq 1 45); do
   URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | grep -v '//api\.' | head -n1 || true)"
   if [ -n "$URL" ]; then
     printf '\n=====================================\n  LINK: %s\n=====================================\n' "$URL"
-    echo "Matikan: ./stop.sh"
+    echo "$URL" > data/link.txt
+    echo "Admin  : $URL/admin"
+    echo "Monitor: python3 monitor.py | Matikan: ./stop.sh"
     exit 0
   fi
   sleep 1
