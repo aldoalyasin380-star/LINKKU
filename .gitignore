@@ -1,0 +1,6 @@
+venv/
+data/
+cloudflared
+*.log
+*.pid
+__pycache__/
